@@ -1,0 +1,9 @@
+**/bin/
+**/obj/
+.vs/
+output/
+.artifacts/
+.local/
+.scratch/OcrDiagnostics/
+**/__pycache__/
+.venv/

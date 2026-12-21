@@ -1,0 +1,12 @@
+.git
+.venv
+.local
+.scratch
+.artifacts
+output
+**/bin
+**/obj
+**/__pycache__
+**/*.jpeg
+**/*.jpg
+**/*.png

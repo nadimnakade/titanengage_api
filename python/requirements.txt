@@ -1,0 +1,4 @@
+Pillow==12.3.0
+pydantic==2.13.4
+paddleocr==3.8.0
+paddlepaddle==3.3.1

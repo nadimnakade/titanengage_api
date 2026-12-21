@@ -1,0 +1,12 @@
+services:
+  - type: web
+    name: titan-engage-ocr
+    runtime: docker
+    dockerfilePath: ./Dockerfile
+    healthCheckPath: /health
+    plan: standard
+    envVars:
+      - key: ASPNETCORE_ENVIRONMENT
+        value: Production
+      - key: PythonOcr__ExecutablePath
+        value: /opt/venv/bin/python
