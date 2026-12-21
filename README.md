@@ -8,7 +8,7 @@ This repository includes `Dockerfile`, `.dockerignore`, and `render.yaml`.
 
 1. Push the project to your Git repository.
 2. On Render, create a Blueprint using `render.yaml`, or create a Web Service with **Docker** as the runtime.
-3. The Blueprint selects **Standard (paid)**. Review the plan and price before creating the service. Memory must accommodate ASP.NET, Python, and the OCR models together; the free plan has not been validated.
+3. The Blueprint selects **Free ($0)** at the user's request. Render Free has 512 MB RAM; earlier OCR tests peaked above that budget. Deployment success alone does not establish that OCR requests fit in memory. Free instances also sleep when idle.
 4. Use `/health` for the health check. The entrypoint binds to `0.0.0.0:$PORT` (default 10000).
 5. Open `https://YOUR-SERVICE.onrender.com/swagger`.
 
