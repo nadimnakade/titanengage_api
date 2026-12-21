@@ -8,7 +8,7 @@ This repository includes `Dockerfile`, `.dockerignore`, and `render.yaml`.
 
 1. Push the project to your Git repository.
 2. On Render, create a Blueprint using `render.yaml`, or create a Web Service with **Docker** as the runtime.
-3. The Blueprint selects **Free ($0)** at the user's request. Render Free has 512 MB RAM; earlier OCR tests peaked above that budget. Deployment success alone does not establish that OCR requests fit in memory. Free instances also sleep when idle.
+3. The Blueprint selects **Free ($0)** at the user's request. **The current PaddleOCR worker does not fit this plan:** a local 512 MB container test killed the worker for exceeding memory and returned HTTP 503, including with smaller detection images and recognition batch size 1. Swagger and health can run, but OCR is not usable on Free with this worker. Free instances also sleep when idle. Running OCR for free requires a different, smaller inference implementation or an external OCR service; neither is configured here.
 4. Use `/health` for the health check. The entrypoint binds to `0.0.0.0:$PORT` (default 10000).
 5. Open `https://YOUR-SERVICE.onrender.com/swagger`.
 

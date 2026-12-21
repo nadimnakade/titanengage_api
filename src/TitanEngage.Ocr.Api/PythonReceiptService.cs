@@ -59,6 +59,8 @@ public sealed class PythonReceiptService(IConfiguration configuration, IWebHostE
                 var error = await stderr;
                 if (process.ExitCode != 0)
                 {
+                    if (process.ExitCode == 137)
+                        throw new OcrUnavailableException("The OCR worker was killed by the host (exit 137), usually because it exceeded the memory limit. The current PaddleOCR worker failed local tests with Render Free's 512 MB limit.");
                     if (process.ExitCode == 2)
                         throw new InvalidDataException("Invalid image. Upload decodable JPEG/PNG images under 10 MB and 24 million pixels.");
                     // Do not log model output or document contents.
