@@ -1,5 +1,8 @@
 namespace TitanEngage.Ocr.Api;
 
+public sealed record BlindDetailsResult(IReadOnlyList<BlindDetailsPage> Pages);
+public sealed record BlindDetailsPage(int PageNumber, IReadOnlyList<ReceiptMeasurement> BlindDetails);
+
 public sealed record ReceiptParty(string? Name, string? Address, string? Phone, string? Email, string? Website, string? TaxNumber);
 public sealed record ReceiptMeasurement(string? TypeOfBlind, decimal? LengthCm, decimal? HeightCm,
     string? Colour, string? HangingType, string? Room, string? OtherDescription);

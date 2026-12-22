@@ -34,6 +34,22 @@ The API locates `.venv/Scripts/python.exe` locally. Override `PythonOcr__Executa
 
 ## Swagger
 
+### Background jobs (recommended for multiple images)
+
+1. `POST /api/ocr/jobs` with multipart `files` returns HTTP 202 with `jobId`, `statusUrl`, and `resultUrl`.
+2. Poll `GET /api/ocr/jobs/{jobId}` every five seconds until `completed` or `failed`.
+3. Fetch `GET /api/ocr/jobs/{jobId}/result`; use `download=true` for a JSON file. Pending results return 202, failed jobs 422, and missing/expired jobs 404.
+
+Results contain only `pages[].pageNumber` and `pages[].blindDetails`, with the seven blind-table columns. Missing readings remain null. Both legacy synchronous endpoints now use this same simplified response schema; the detailed extraction fields described below remain internal to the Python worker.
+
+Jobs run in memory with one consumer, two waiting slots, and at most 20 retained job records. Results expire 30 minutes after completion. IIS restarts/recycles lose jobs and results; use a single application worker process. Queue capacity returns 503. Submission endpoints share a limit of five requests per minute per process; polling is excluded. Job IDs are private bearer references, not user authentication.
+
+Python stays loaded between requests to avoid repeated model startup. Upload disconnection after acceptance does not cancel background OCR. The old synchronous endpoint still depends on its HTTP connection remaining open.
+
+Diagnostics are written to `../diagnostics/ocr-application.log` relative to the application content root. Grant the app pool Modify access to that folder. Logs rotate at approximately 10 MB with two backups and contain timing, job IDs, and worker progress, not receipt contents. IIS stdout capture is not required.
+
+Local background-job verification: three images accepted in 0.32 seconds, completed in approximately 106 seconds, returning 14 rows (3/8/3). Pending-result, download, unknown-job, and invalid-image failure responses were checked. This does not measure improved OCR accuracy.
+
 Use **POST /api/ocr/invoices**, **Try it out**, then **Choose Files**. Hold Ctrl/Shift to select multiple images and click **Execute**. Set `download=true` for `receipt-ocr.json`.
 
 Each image is a separate `pages[]` entry. Page references and totals are not merged or summed, so unrelated receipts can be uploaded together without conflating their fields.

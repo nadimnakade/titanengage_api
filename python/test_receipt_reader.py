@@ -1,12 +1,13 @@
 import base64
 import io
+import json
 import unittest
 from unittest.mock import patch
 
 from PIL import Image
 from pydantic import ValidationError
 
-from receipt_reader import Receipt, prepare_image, read_request
+from receipt_reader import Receipt, prepare_image, read_request, main
 
 
 def receipt(reference, total):
@@ -22,6 +23,24 @@ def receipt(reference, total):
 
 
 class ReceiptTests(unittest.TestCase):
+    def test_server_recovers_after_invalid_image_without_restarting(self):
+        output = io.StringIO()
+        with patch('sys.argv', ['receipt_reader.py', '--serve']), \
+             patch('sys.stdin', io.StringIO('{}\n{}\n{}\n')), patch('sys.stdout', output), \
+             patch('receipt_reader.read_request', side_effect=[{'pages': [1]}, ValueError(), {'pages': [2]}]):
+            main()
+        self.assertEqual([json.loads(line) for line in output.getvalue().splitlines()],
+                         [{'result': {'pages': [1]}}, {'invalidImage': True}, {'result': {'pages': [2]}}])
+
+    def test_server_stops_after_model_failure(self):
+        output = io.StringIO()
+        with patch('sys.argv', ['receipt_reader.py', '--serve']), \
+             patch('sys.stdin', io.StringIO('{}\n{}\n')), patch('sys.stdout', output), \
+             patch('receipt_reader.read_request', side_effect=RuntimeError()) as read:
+            main()
+        self.assertEqual(read.call_count, 1)
+        self.assertEqual(json.loads(output.getvalue()), {'workerFailed': True})
+
     def test_multiple_pages_preserve_independent_references_and_totals(self):
         with patch('receipt_reader.transcribe', side_effect=[receipt('A', 15), receipt('B', 90)]):
             result = read_request({'files': [{'name': 'a.jpg', 'content': 'a'},

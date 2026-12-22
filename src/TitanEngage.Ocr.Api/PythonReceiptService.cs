@@ -4,13 +4,16 @@ using System.Text.Json;
 
 namespace TitanEngage.Ocr.Api;
 
-public sealed class PythonReceiptService(IConfiguration configuration, IWebHostEnvironment environment, ILogger<PythonReceiptService> logger)
+public sealed class PythonReceiptService(IConfiguration configuration, IWebHostEnvironment environment, ILogger<PythonReceiptService> logger) : IDisposable
 {
     private readonly SemaphoreSlim gate = new(1);
     private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web);
+    private Process? worker;
+    private Task? stderrDrain;
 
     public async Task<VisionOcrResult> ReadAsync(IReadOnlyList<IFormFile> files, CancellationToken cancellationToken)
     {
+        var timer = Stopwatch.StartNew();
         if (files.Count is < 1 or > 5) throw new InvalidDataException("Upload 1 to 5 images.");
         var inputs = new List<object>();
         foreach (var file in files)
@@ -29,63 +32,104 @@ public sealed class PythonReceiptService(IConfiguration configuration, IWebHostE
         await gate.WaitAsync(cancellationToken);
         try
         {
-            var executable = configuration["PythonOcr:ExecutablePath"];
-            if (string.IsNullOrWhiteSpace(executable))
-                executable = OperatingSystem.IsWindows()
-                    ? Path.GetFullPath("../../.venv/Scripts/python.exe", environment.ContentRootPath) : "python3";
-            var start = new ProcessStartInfo(executable)
-            {
-                UseShellExecute = false, CreateNoWindow = true,
-                RedirectStandardInput = true, RedirectStandardOutput = true, RedirectStandardError = true,
-                StandardInputEncoding = new UTF8Encoding(false), StandardOutputEncoding = Encoding.UTF8,
-                StandardErrorEncoding = Encoding.UTF8
-            };
-            start.ArgumentList.Add(Path.Combine(AppContext.BaseDirectory, "Python", "receipt_reader.py"));
-            start.Environment["PYTHONUTF8"] = "1";
-            using var process = new Process { StartInfo = start };
-            try { process.Start(); }
-            catch (System.ComponentModel.Win32Exception)
-            { throw new OcrUnavailableException("Python is unavailable. Configure PythonOcr:ExecutablePath and run scripts/Install-PythonOcr.ps1."); }
+            logger.LogInformation("OCR acquired worker Pages={Pages} WaitAndValidationMs={ElapsedMs}", files.Count, timer.ElapsedMilliseconds);
+            var process = GetWorker();
             using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
             timeout.CancelAfter(TimeSpan.FromSeconds(files.Count * 120 + 60));
-            var stdout = process.StandardOutput.ReadToEndAsync(timeout.Token);
-            var stderr = process.StandardError.ReadToEndAsync(timeout.Token);
             try
             {
-                await process.StandardInput.WriteAsync(JsonSerializer.Serialize(new { files = inputs }).AsMemory(), timeout.Token);
-                process.StandardInput.Close();
-                await process.WaitForExitAsync(timeout.Token);
-                var output = await stdout;
-                var error = await stderr;
-                if (process.ExitCode != 0)
-                {
-                    if (process.ExitCode == 137)
-                        throw new OcrUnavailableException("The OCR worker was killed by the host (exit 137), usually because it exceeded the memory limit. The current PaddleOCR worker failed local tests with Render Free's 512 MB limit.");
-                    if (process.ExitCode == 2)
-                        throw new InvalidDataException("Invalid image. Upload decodable JPEG/PNG images under 10 MB and 24 million pixels.");
-                    // Do not log model output or document contents.
-                    logger.LogWarning("Python OCR exited with code {ExitCode}", process.ExitCode);
-                    throw new OcrUnavailableException("PaddleOCR failed. Install the Python dependencies and preload the OCR models with scripts/Install-PythonOcr.ps1. See server logs for the exit code.");
-                }
-                try
-                {
-                    var result = JsonSerializer.Deserialize<VisionOcrResult>(output, JsonOptions);
-                    if (result?.Pages?.Count != files.Count) throw new JsonException();
-                    return result;
-                }
-                catch (JsonException) { throw new OcrUnavailableException("Python OCR returned an invalid result. No partial result was accepted."); }
+                await process.StandardInput.WriteLineAsync(JsonSerializer.Serialize(new { files = inputs }).AsMemory(), timeout.Token);
+                await process.StandardInput.FlushAsync(timeout.Token);
+                var output = await process.StandardOutput.ReadLineAsync(timeout.Token);
+                if (output is null) throw new IOException("OCR worker exited.");
+                using var response = JsonDocument.Parse(output);
+                if (response.RootElement.TryGetProperty("invalidImage", out _))
+                    throw new InvalidDataException("Invalid image. Upload decodable JPEG/PNG images under 10 MB and 24 million pixels.");
+                if (!response.RootElement.TryGetProperty("result", out var resultElement))
+                    throw new JsonException();
+                var result = resultElement.Deserialize<VisionOcrResult>(JsonOptions);
+                if (result?.Pages?.Count != files.Count) throw new JsonException();
+                logger.LogInformation("OCR worker completed Pages={Pages} ElapsedMs={ElapsedMs}", files.Count, timer.ElapsedMilliseconds);
+                return result;
             }
-            catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
-            { throw new OcrUnavailableException("PaddleOCR timed out. Try fewer images per request or increase CPU resources."); }
-            finally
+            catch (OperationCanceledException)
             {
-                if (!process.HasExited)
-                {
-                    process.Kill(entireProcessTree: true);
-                    await process.WaitForExitAsync(CancellationToken.None);
-                }
+                logger.LogWarning("OCR canceled ClientAborted={ClientAborted} ElapsedMs={ElapsedMs}", cancellationToken.IsCancellationRequested, timer.ElapsedMilliseconds);
+                StopWorker();
+                if (cancellationToken.IsCancellationRequested) throw;
+                throw new OcrUnavailableException("PaddleOCR timed out. Try fewer images per request or increase CPU resources.");
+            }
+            catch (Exception exception) when (exception is not InvalidDataException &&
+                exception is IOException or JsonException or InvalidOperationException)
+            {
+                logger.LogWarning("Python OCR worker failed Type={Type} ExitCode={ExitCode} ElapsedMs={ElapsedMs}",
+                    exception.GetType().Name, process.HasExited ? process.ExitCode : (int?)null, timer.ElapsedMilliseconds);
+                StopWorker();
+                throw new OcrUnavailableException("PaddleOCR worker failed. Check Python dependencies, models and available memory; retry the request.");
             }
         }
         finally { gate.Release(); }
     }
+
+    private Process GetWorker()
+    {
+        if (worker is { HasExited: false }) return worker;
+        StopWorker();
+        var executable = configuration["PythonOcr:ExecutablePath"];
+        if (string.IsNullOrWhiteSpace(executable))
+            executable = OperatingSystem.IsWindows()
+                ? Path.GetFullPath("../../.venv/Scripts/python.exe", environment.ContentRootPath) : "python3";
+        var start = new ProcessStartInfo(executable)
+        {
+            UseShellExecute = false, CreateNoWindow = true,
+            RedirectStandardInput = true, RedirectStandardOutput = true, RedirectStandardError = true,
+            StandardInputEncoding = new UTF8Encoding(false), StandardOutputEncoding = Encoding.UTF8,
+            StandardErrorEncoding = Encoding.UTF8
+        };
+        start.ArgumentList.Add(Path.Combine(AppContext.BaseDirectory, "Python", "receipt_reader.py"));
+        start.ArgumentList.Add("--serve");
+        start.Environment["PYTHONUTF8"] = "1";
+        var process = new Process { StartInfo = start };
+        try { process.Start(); }
+        catch (System.ComponentModel.Win32Exception)
+        {
+            process.Dispose();
+            throw new OcrUnavailableException("Python is unavailable. Check PythonOcr:ExecutablePath.");
+        }
+        worker = process;
+        logger.LogInformation("OCR worker started Pid={Pid}", process.Id);
+        stderrDrain = DrainErrorsAsync(process.StandardError);
+        return process;
+    }
+
+    private async Task DrainErrorsAsync(StreamReader reader)
+    {
+        // Consume diagnostics without retaining or logging receipt contents.
+        try
+        {
+            while (await reader.ReadLineAsync() is { } line)
+                if (System.Text.RegularExpressions.Regex.IsMatch(line, @"^OCR_PROGRESS page=\d+ phase=(start|complete) elapsed_ms=\d+$"))
+                    logger.LogInformation("OCR worker progress {Progress}", line);
+        }
+        catch (Exception exception) when (exception is IOException or ObjectDisposedException) { }
+    }
+
+    private void StopWorker()
+    {
+        if (worker is null) return;
+        try
+        {
+            if (!worker.HasExited) worker.Kill(entireProcessTree: true);
+            worker.WaitForExit();
+            stderrDrain?.GetAwaiter().GetResult();
+        }
+        finally
+        {
+            worker.Dispose();
+            worker = null;
+            stderrDrain = null;
+        }
+    }
+
+    public void Dispose() => StopWorker();
 }

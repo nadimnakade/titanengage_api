@@ -5,6 +5,7 @@ import json
 import os
 import sys
 import contextlib
+import time
 from pathlib import Path
 
 from PIL import Image, ImageOps, UnidentifiedImageError
@@ -108,7 +109,10 @@ def read_request(request: dict) -> dict:
     model = "PP-OCRv5"
     pages = []
     for number, file in enumerate(files, 1):
+        started = time.perf_counter()
+        print(f'OCR_PROGRESS page={number} phase=start elapsed_ms=0', file=sys.stderr, flush=True)
         receipt = transcribe(file["content"], model)
+        print(f'OCR_PROGRESS page={number} phase=complete elapsed_ms={int((time.perf_counter()-started)*1000)}', file=sys.stderr, flush=True)
         pages.append({"pageNumber": number, "sourceFile": file["name"],
                       "needsReview": True, **receipt.model_dump()})
     return {"engine": f"paddleocr/{model}/cpu", "needsReview": True, "pages": pages,
@@ -119,6 +123,19 @@ def read_request(request: dict) -> dict:
 
 
 def main():
+    if sys.argv[1:] == ['--serve']:
+        # One JSON line per request; retain cached models between requests.
+        for line in sys.stdin:
+            try:
+                response = {'result': read_request(json.loads(line))}
+            except (ValueError, UnidentifiedImageError, Image.DecompressionBombError):
+                response = {'invalidImage': True}
+            except Exception:
+                response = {'workerFailed': True}
+            print(json.dumps(response, ensure_ascii=True), flush=True)
+            if response.get('workerFailed'):
+                break
+        return
     # File arguments are useful for repeatable local evaluations; API input uses stdin.
     if len(sys.argv) > 1:
         request = {"files": [{"name": Path(path).name,

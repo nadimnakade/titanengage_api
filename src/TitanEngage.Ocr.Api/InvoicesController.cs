@@ -4,6 +4,7 @@ using Microsoft.AspNetCore.Mvc;
 namespace TitanEngage.Ocr.Api;
 
 [ApiController]
+[Microsoft.AspNetCore.RateLimiting.EnableRateLimiting("ocr")]
 [Route("api/ocr/invoices")]
 public sealed class InvoicesController(TesseractOcrService ocr, MeasurementTableReader tableReader, PythonReceiptService python) : ControllerBase
 {
@@ -13,7 +14,7 @@ public sealed class InvoicesController(TesseractOcrService ocr, MeasurementTable
     /// <summary>Read receipt text and structured fields with Python PaddleOCR on CPU.</summary>
     [HttpPost]
     [Consumes("multipart/form-data")]
-    [ProducesResponseType<VisionOcrResult>(StatusCodes.Status200OK)]
+    [ProducesResponseType<BlindDetailsResult>(StatusCodes.Status200OK)]
     [ProducesResponseType(StatusCodes.Status400BadRequest)]
     [ProducesResponseType(StatusCodes.Status503ServiceUnavailable)]
     [RequestSizeLimit(55 * 1024 * 1024)]
@@ -22,7 +23,9 @@ public sealed class InvoicesController(TesseractOcrService ocr, MeasurementTable
     {
         try
         {
-            var result = await python.ReadAsync(files, cancellationToken);
+            var extracted = await python.ReadAsync(files, cancellationToken);
+            var result = new BlindDetailsResult(extracted.Pages
+                .Select(page => new BlindDetailsPage(page.PageNumber, page.MeasurementRows)).ToArray());
             if (!download) return Ok(result);
             return File(JsonSerializer.SerializeToUtf8Bytes(result,
                 new JsonSerializerOptions(JsonSerializerDefaults.Web) { WriteIndented = true }),
@@ -36,7 +39,7 @@ public sealed class InvoicesController(TesseractOcrService ocr, MeasurementTable
     /// <summary>Legacy Tesseract reader (limited handwriting accuracy).</summary>
     [HttpPost("tesseract")]
     [Consumes("multipart/form-data")]
-    [ProducesResponseType<InvoiceOcrResult>(StatusCodes.Status200OK)]
+    [ProducesResponseType<BlindDetailsResult>(StatusCodes.Status200OK)]
     [ProducesResponseType(StatusCodes.Status400BadRequest)]
     [ProducesResponseType(StatusCodes.Status503ServiceUnavailable)]
     [RequestSizeLimit(55 * 1024 * 1024)]
@@ -79,7 +82,9 @@ public sealed class InvoicesController(TesseractOcrService ocr, MeasurementTable
             }
         }
 
-        var result = InvoiceExtractor.Extract(pages);
+        var result = new BlindDetailsResult(pages.Select(page => new BlindDetailsPage(page.PageNumber,
+            page.MeasurementRows.Select(row => new ReceiptMeasurement(row.TypeOfBlind, row.LengthCm,
+                row.HeightCm, row.Colour, row.HangingType, row.Room, row.OtherDescription)).ToArray())).ToArray());
         if (!download) return Ok(result);
         var bytes = JsonSerializer.SerializeToUtf8Bytes(result, new JsonSerializerOptions(JsonSerializerDefaults.Web) { WriteIndented = true });
         return File(bytes, "application/json", "invoice-ocr.json");
